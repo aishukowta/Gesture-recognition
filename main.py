@@ -1,77 +1,151 @@
 import cv2
 import mediapipe as mp
 import pyautogui
+import math
+import time
 
-mp_hands = mp.solutions.hands
-hands = mp_hands.Hands()
+pyautogui.PAUSE = 0
+pyautogui.FAILSAFE = False
 
-mp_drawing = mp.solutions.drawing_utils
+BaseOptions = mp.tasks.BaseOptions
+HandLandmarker = mp.tasks.vision.HandLandmarker
+HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+VisionRunningMode = mp.tasks.vision.RunningMode
+
+result_data = None
+
+def callback(result, output_image, timestamp_ms):
+    global result_data
+    result_data = result
+
+options = HandLandmarkerOptions(
+    base_options=BaseOptions(model_asset_path="hand_landmarker.task"),
+    running_mode=VisionRunningMode.LIVE_STREAM,
+    result_callback=callback,
+    num_hands=1
+)
+
+landmarker = HandLandmarker.create_from_options(options)
 
 screen_width, screen_height = pyautogui.size()
 
 cap = cv2.VideoCapture(0)
-prev_x = None
-prev_y = None
-# initial_dist = None
+cap.set(3, 960)
+cap.set(4, 540)
+
+# ----------- CURSOR SMOOTHING -----------
+alpha = 0.2
+prev_x, prev_y = 0, 0
+
+# ----------- CLICK CONTROL -----------
+click_threshold = 0.04
+click_hold_time = 0.2
+
+click_start = None
+clicking = False
+
+last_click_time = 0
+double_click_gap = 0.3
+
+# ----------- UTIL -----------
+def dist(p1, p2):
+    return math.hypot(p1.x - p2.x, p1.y - p2.y)
+
+frame_timestamp = 0
+prev_time = 0
+
 while cap.isOpened():
     ret, frame = cap.read()
+    if not ret:
+        break
 
-    # mirror image
     frame = cv2.flip(frame, 1)
+    h, w, _ = frame.shape
 
-    # Convert to rgb --bgr is cv ka default...convert to rgb bcs mediapipe rgb me operate krta hai
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    results = hands.process(rgb_frame)  # hand landmarks detect krne ko
-    if results.multi_hand_landmarks:  # agar hands detect hue to
-        for landmarks in results.multi_hand_landmarks:
-            # hand check krne ko
-            handedness = results.multi_handedness[results.multi_hand_landmarks.index(landmarks)].classification[0].label
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-            mp_drawing.draw_landmarks(frame, landmarks, mp_hands.HAND_CONNECTIONS)
-            # draws hand landmarks and connections on the frame
-            index_tip = landmarks.landmark[mp_hands.HandLandmark.INDEX_FINGER_TIP]
-            index_mid = landmarks.landmark[mp_hands.HandLandmark.INDEX_FINGER_PIP]
+    landmarker.detect_async(mp_image, frame_timestamp)
+    frame_timestamp += 1
 
-            if handedness == "Left":  # left mouse
+    results = result_data
 
-                # if initial_dist is None:
-                #     initial_dist = index_tip.y - index_mid.y
+    if results and results.hand_landmarks:
+        hand = results.hand_landmarks[0]
 
-                mcp_x = landmarks.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_MCP].x
-                mcp_y = landmarks.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_MCP].y
+        index_tip = hand[8]
+        thumb_tip = hand[4]
+        middle_tip = hand[12]
 
-                cursor_x = int(mcp_x * screen_width)
-                cursor_y = int(mcp_y * screen_height)
+        # ----------- CURSOR (SMOOTH) -----------
+        x = index_tip.x * screen_width
+        y = index_tip.y * screen_height
 
-                pyautogui.moveTo(cursor_x, cursor_y, duration=0.1)
+        smooth_x = prev_x + alpha * (x - prev_x)
+        smooth_y = prev_y + alpha * (y - prev_y)
 
-                # current_dist = index_tip.y - index_mid.y
-                if index_tip.y >= index_mid.y:
-                    pyautogui.click()
+        if abs(smooth_x - prev_x) > 2 or abs(smooth_y - prev_y) > 2:
+            pyautogui.moveTo(smooth_x, smooth_y)
 
-            elif handedness == "Right":  # right keyboard
-                x, y = int(index_tip.x * screen_width), int(index_tip.y * screen_height)
-                if prev_x is not None and prev_y is not None:
-                    dx = x - prev_x
-                    dy = y - prev_y
+        prev_x, prev_y = smooth_x, smooth_y
 
-                    if abs(dx) > abs(dy):
-                        if dx > 50:  # right
-                            pyautogui.press('right')
-                        elif dx < -50:  # left
-                            pyautogui.press('left')
-                    else:  # Vertical swipe
-                        if dy > 50:  # down
-                            pyautogui.press('down')
-                        elif dy < -50:  # up
-                            pyautogui.press('up')
+        # ----------- CLICK LOGIC -----------
+        pinch = dist(index_tip, thumb_tip)
 
-                prev_x = x
-                prev_y = y
+        # Pinch started
+        if pinch < click_threshold:
+            if click_start is None:
+                click_start = time.time()
 
-    cv2.imshow("Gesture Recognition", frame)
+            # HOLD → Drag
+            elif time.time() - click_start > click_hold_time:
+                if not clicking:
+                    pyautogui.mouseDown()
+                    clicking = True
 
-    if cv2.waitKey(10) & 0xFF == ord('q'):
+        # Pinch released
+        else:
+            if click_start is not None:
+                duration = time.time() - click_start
+
+                # QUICK PINCH → Click / Double Click
+                if duration < click_hold_time:
+                    current_time = time.time()
+
+                    if current_time - last_click_time < double_click_gap:
+                        pyautogui.doubleClick()
+                        last_click_time = 0
+                    else:
+                        pyautogui.click()
+                        last_click_time = current_time
+
+            click_start = None
+
+            if clicking:
+                pyautogui.mouseUp()
+                clicking = False
+
+        # ----------- SIMPLE SCROLL (OLD STYLE) -----------
+        if index_tip.y < hand[6].y and middle_tip.y < hand[10].y:
+            pyautogui.scroll(20)
+        elif index_tip.y > hand[6].y and middle_tip.y > hand[10].y:
+            pyautogui.scroll(-20)
+
+        # ----------- VISUALS -----------
+        cv2.circle(frame, (int(index_tip.x * w), int(index_tip.y * h)), 8, (0,255,0), -1)
+        cv2.circle(frame, (int(thumb_tip.x * w), int(thumb_tip.y * h)), 8, (255,0,0), -1)
+
+    # ----------- FPS -----------
+    curr_time = time.time()
+    fps = 1 / (curr_time - prev_time) if prev_time else 0
+    prev_time = curr_time
+
+    cv2.putText(frame, f'FPS: {int(fps)}', (10,30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,255), 2)
+
+    cv2.imshow("AI Gesture Mouse", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
 cap.release()
